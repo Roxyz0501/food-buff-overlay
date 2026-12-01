@@ -74,6 +74,18 @@ internal static class Program
                     var accent = image.GetPixel(2, image.Height / 2);
                     Assert(accent.R > 200 && accent.G < 140, "Missing food uses personal overlay red accent");
                 }
+                placement.PartyWarningMinutes = 7;
+                source.Party[0] = Tuple.Create(3u, "Test Member", FoodBuffState.FromRemaining(TimeSpan.FromMinutes(9), 12));
+                source.Party.Add(Tuple.Create(4u, "Other Member", FoodBuffState.Unavailable()));
+                partyWindow.RefreshRows(source, tracker);
+                Assert(!partyWindow.Visible, "Healthy and unavailable members must not trigger a party warning");
+                source.Party[1] = Tuple.Create(4u, "Other Member", FoodBuffState.FromRemaining(TimeSpan.FromMinutes(7), 12));
+                partyWindow.RefreshRows(source, tracker);
+                Assert(partyWindow.Visible && partyWindow.AccessibleDescription.Contains("Test Member") &&
+                    partyWindow.AccessibleDescription.Contains("Other Member"), "One member at the party threshold shows the full list");
+                source.Party.RemoveAt(1);
+                partyWindow.RefreshRows(source, tracker);
+                Assert(!partyWindow.Visible, "Hide when the last warning clears");
                 placement.Left += 80;
                 partyWindow.RefreshRows(new FfxivDataSource(), new FoodBuffLogTracker());
                 Assert(partyWindow.Left == placement.PartyLeft && partyWindow.Top == placement.PartyTop, "Party position must be independent");

@@ -132,6 +132,11 @@ namespace FoodBuffOverlay
                     ? Localization.Get(language, "OverlayMissing") : OverlayForm.FormatRemaining(state.Remaining);
                 return Tuple.Create(member.Item2, text, state.Condition);
             }).ToArray();
+            if (!settings.PartyPreview && !next.Any(row => row.Item3 == FoodBuffCondition.Missing || row.Item3 == FoodBuffCondition.Expiring))
+            {
+                if (Visible) Hide();
+                return;
+            }
             if (next.Length == 0)
                 next = new[] { Tuple.Create("Player A", "11:59", settings.PartyWarningMinutes >= 12 ? FoodBuffCondition.Expiring : FoodBuffCondition.Active),
                     Tuple.Create("Player B", Localization.Get(language, "OverlayMissing"), FoodBuffCondition.Missing) };
