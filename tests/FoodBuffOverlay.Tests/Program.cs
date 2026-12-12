@@ -45,6 +45,7 @@ internal static class Program
             VerifySupportLink();
             VerifyLocalizedUi(args.FirstOrDefault(x => x.EndsWith("RoxyzsActPlugin.dll", StringComparison.OrdinalIgnoreCase)));
             VerifyParty();
+            VerifyPersonalCountdown();
             var placement = new PluginSettings { PartyLeft = Screen.PrimaryScreen.WorkingArea.Left + 40, PartyTop = Screen.PrimaryScreen.WorkingArea.Top + 60 };
             using (var partyWindow = new PartyForm(placement))
             {
@@ -59,6 +60,10 @@ internal static class Program
                 partyWindow.RefreshRows(source, tracker);
                 var handle = partyWindow.Handle;
                 Assert(partyWindow.Visible && partyWindow.Opacity > 0 && partyWindow.AccessibleDescription.Contains("11:59"), "Party preview in solo/outside duty");
+                var invalidations = 0;
+                partyWindow.Invalidated += (s, e) => invalidations++;
+                partyWindow.RefreshRows(source, tracker);
+                Assert(invalidations == 0, "Static party preview should not repaint");
                 placement.PartyLocked = true;
                 partyWindow.RefreshRows(source, tracker);
                 Assert(handle == partyWindow.Handle, "Locking must preserve the party window");
@@ -74,6 +79,20 @@ internal static class Program
                     var accent = image.GetPixel(2, image.Height / 2);
                     Assert(accent.R > 200 && accent.G < 140, "Missing food uses personal overlay red accent");
                 }
+                invalidations = 0;
+                partyWindow.RefreshRows(source, tracker);
+                Assert(invalidations == 0, "Unchanged party warning should not repaint");
+                source.Party[0] = Tuple.Create(5u, "Replacement", FoodBuffState.Missing());
+                partyWindow.RefreshRows(source, tracker);
+                Assert(invalidations > 0 && partyWindow.AccessibleDescription.Contains("Replacement"), "Same-size roster change");
+                tracker.ProcessLine(StatusLine(26, DateTime.Now.AddSeconds(-1), 5, 3600));
+                partyWindow.RefreshRows(source, tracker);
+                Assert(!partyWindow.Visible, "A log-only food gain should clear the last party warning");
+                placement.Language = "ja";
+                tracker.ProcessLine(StatusLine(30, DateTime.Now, 5, 0));
+                partyWindow.RefreshRows(source, tracker);
+                Assert(partyWindow.Visible && partyWindow.AccessibleDescription.Contains(Localization.Get("ja", "OverlayMissing")),
+                    "Food removal should show the warning again in the current language");
                 placement.PartyWarningMinutes = 7;
                 source.Party[0] = Tuple.Create(3u, "Test Member", FoodBuffState.FromRemaining(TimeSpan.FromMinutes(9), 12));
                 source.Party.Add(Tuple.Create(4u, "Other Member", FoodBuffState.Unavailable()));
@@ -99,6 +118,48 @@ internal static class Program
             Console.Error.WriteLine("FoodBuffOverlay tests: FAIL");
             Console.Error.WriteLine(ex);
             return 1;
+        }
+    }
+
+    private static void VerifyPersonalCountdown()
+    {
+        var settings = new PluginSettings { Language = "en", Locked = true };
+        var sample = FoodBuffState.FromRemaining(TimeSpan.FromMinutes(13), 12);
+        var threshold = sample.SampledAtUtc.AddMinutes(1);
+        using (var overlay = new OverlayForm(settings))
+        {
+            overlay.Location = new System.Drawing.Point(-20000, -20000);
+            overlay.SetState(sample.At(threshold.AddMilliseconds(-1), 12));
+            Assert(!overlay.Visible, "Do not warn before the exact threshold");
+            var warning = sample.At(threshold, 12);
+            overlay.SetState(warning);
+            Assert(overlay.Visible && OverlayForm.FormatRemaining(warning.Seconds) == "12:00", "Show at the threshold");
+            int invalidations = 0;
+            overlay.Invalidated += (s, e) => invalidations++;
+            overlay.SetState(sample.At(threshold.AddMilliseconds(200), 12));
+            Assert(invalidations == 0, "The same rounded second should not repaint");
+            overlay.SetState(sample.At(threshold.AddSeconds(1), 12));
+            Assert(invalidations > 0, "A changed countdown second should repaint");
+            Assert(sample.At(threshold.AddMinutes(13), 12).Seconds == 0, "Do not display a negative countdown");
+            overlay.SetState(FoodBuffState.Missing().At(threshold, 12));
+            invalidations = 0;
+            overlay.SetState(FoodBuffState.Missing().At(threshold, 12));
+            Assert(overlay.Visible && invalidations == 0, "A static missing-food warning should not repaint");
+            settings.Language = "ja";
+            overlay.SetState(FoodBuffState.Missing().At(threshold, 12));
+            Assert(invalidations > 0, "A language change must refresh static text");
+            overlay.Allowed = false;
+            overlay.SetState(warning);
+            Assert(!overlay.Visible, "Outside duty");
+            settings.PositionPreview = true;
+            overlay.SetState(sample.At(threshold, 7));
+            invalidations = 0;
+            overlay.SetState(sample.At(threshold.AddSeconds(1), 7));
+            Assert(overlay.Visible && invalidations == 0, "A static preview ignores hidden countdown changes");
+            settings.PositionPreview = false;
+            overlay.Allowed = true;
+            overlay.SetState(sample.At(threshold, 7));
+            Assert(!overlay.Visible, "Preview ends without a warning at the new threshold");
         }
     }
 
@@ -128,6 +189,17 @@ internal static class Program
                 "Replay read bytes appended after its fixed boundary.");
             Assert(tracker.Resolve(FoodBuffState.Missing(), 0x102, 12).Condition == FoodBuffCondition.Active,
                 "Replay did not recover a status present at the captured boundary.");
+
+            var splitPath = Path.Combine(root, "split.log");
+            var first = StatusLine(26, old, 0x103, 3600) + "\n";
+            var padding = 32768 - 1 - Encoding.UTF8.GetPreamble().Length - Encoding.UTF8.GetByteCount(first);
+            File.WriteAllText(splitPath, first + new string('x', padding - 1) + "\n" +
+                StatusLine(26, old, 0x104, 3600) + "\n", Encoding.UTF8);
+            var split = new FoodBuffLogTracker();
+            split.ReplayCurrentLogAsync(splitPath, CancellationToken.None).GetAwaiter().GetResult();
+            Assert(split.Resolve(FoodBuffState.Missing(), 0x103, 12).Condition == FoodBuffCondition.Active &&
+                split.Resolve(FoodBuffState.Missing(), 0x104, 12).Condition == FoodBuffCondition.Active,
+                "Replay skipped a UTF-8 BOM or a status prefix crossing the read boundary.");
 
             var clippedPath = Path.Combine(root, "clipped.log");
             var clipped = StatusLine(26, old, 0x201, 3600);
@@ -168,6 +240,30 @@ internal static class Program
 
             Assert(!cap.ProcessLine("00|not a status event|30|name|1|source|name|00000001|target"),
                 "Unrelated log lines should be rejected before full status parsing.");
+
+            var concurrent = new FoodBuffLogTracker();
+            var origin = DateTime.Now.AddMinutes(-1);
+            var snapshot = FoodBuffState.FromRemaining(TimeSpan.FromMinutes(2), 12);
+            Parallel.Invoke(
+                () =>
+                {
+                    for (int i = 0; i < 1000; i++)
+                        concurrent.ProcessLine(StatusLine(i % 2 == 0 ? 26 : 30, origin.AddMilliseconds(i * 10), 3, 1800));
+                },
+                () =>
+                {
+                    for (int i = 0; i < 1000; i++)
+                    {
+                        var now = DateTime.UtcNow;
+                        var fallback = concurrent.ResolveMemberAt(FoodBuffState.Missing(), 3, now, 12);
+                        Assert(fallback.Condition == FoodBuffCondition.Active || fallback.Condition == FoodBuffCondition.Missing,
+                            "A party lookup observed an incomplete log event");
+                        Assert(concurrent.ResolveMemberAt(snapshot, 3, now, 12).Condition == FoodBuffCondition.Expiring,
+                            "A known snapshot must take precedence over the concurrent log");
+                    }
+                });
+            Assert(concurrent.ResolveMemberAt(FoodBuffState.Missing(), 3, DateTime.UtcNow, 12).Condition == FoodBuffCondition.Missing,
+                "The final removal must be visible after the writer stops");
         }
         finally { Directory.Delete(root, true); }
     }
@@ -449,13 +545,23 @@ internal static class Program
         public byte type => 1;
         public int PartyType { get; set; }
         public string Name => "Player" + ID;
-        public object[] NetworkBuffs => new object[0];
+        public object[] NetworkBuffs { get; set; } = Array.Empty<object>();
+    }
+    private sealed class FieldBuff
+    {
+        public ushort BuffID = 48;
+        public double Duration = 750;
+        public DateTime Timestamp;
     }
     private sealed class SampleRepo
     {
         public List<SampleMember> Members = new List<SampleMember>();
-        public uint Player() => 1;
-        public List<SampleMember> Combatants() => Members;
+        public uint PlayerId = 1;
+        public int Lists, ClockReads;
+        public DateTime Now = DateTime.Now;
+        public uint Player() => PlayerId;
+        public DateTime Clock() { ClockReads++; return Now; }
+        public List<SampleMember> Combatants() { Lists++; return Members; }
         public uint Zone { get; set; }
         public uint Territory() => Zone;
     }
@@ -468,6 +574,7 @@ internal static class Program
         bind("repository",repo);
         bind("getPlayerId",typeof(SampleRepo).GetMethod("Player"));
         bind("getCombatants",typeof(SampleRepo).GetMethod("Combatants"));
+        bind("getServerTimestamp",typeof(SampleRepo).GetMethod("Clock"));
         bind("territory",typeof(SampleRepo).GetMethod("Territory"));
         bind("resources",typeof(SampleRepo).GetMethod("Territory"));
         bind("duties",new Dictionary<uint,string>{{42,"Duty"}});
@@ -487,6 +594,20 @@ internal static class Program
         Assert(source.InDuty && source.Party.Select(x=>x.Item1).SequenceEqual(new uint[]{1,3}),"Party roster");
         source.Read(12,true,false,false);
         Assert(source.Party.Count==0,"Party disabled");
+        Assert(repo.ClockReads == 0, "Empty buffs should not query server time");
+        repo.Members[0].NetworkBuffs = new object[] { new FieldBuff { Timestamp = repo.Now.AddSeconds(-30) } };
+        repo.Members[2].NetworkBuffs = new object[] { new { BuffID = 3 }, new { BuffID = 48, Duration = 1800, Timestamp = repo.Now } };
+        var own = source.Read(12, true, true, true);
+        Assert(repo.ClockReads == 1 && own.Remaining == TimeSpan.FromMinutes(12) &&
+            own.Condition == FoodBuffCondition.Expiring && source.Party[1].Item3.Remaining == TimeSpan.FromMinutes(30),
+            "Use one timestamp for the player and party, supporting both buff fields and properties");
+        repo.Now = repo.Now.AddSeconds(1);
+        Assert(source.Read(12, true, true, true).Remaining == TimeSpan.FromSeconds(719) && repo.ClockReads == 2,
+            "Each poll should read fresh server time");
+        var lists = repo.Lists;
+        repo.PlayerId = 0;
+        Assert(source.Read(12, true, true, true).Condition == FoodBuffCondition.Unavailable &&
+            repo.Lists == lists && source.Party.Count == 0, "Logout should drop the roster without reading combatants");
     }
 
     private static void VerifyRepositoryIsConfigured()

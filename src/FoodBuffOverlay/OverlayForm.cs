@@ -17,7 +17,9 @@ namespace FoodBuffOverlay
         private readonly Color transparencyColor = Color.FromArgb(1, 2, 3);
         private readonly Timer boundsTimer;
         private PluginSettings settings;
-        private FoodBuffState state = FoodBuffState.Unavailable();
+        private FoodBuffDisplay state;
+        private string displayedLanguage;
+        private bool displayedLocked;
         private bool initialized;
         private bool appliedLocked;
 
@@ -75,25 +77,34 @@ namespace FoodBuffOverlay
                     desired.Location = new Point(Screen.PrimaryScreen.WorkingArea.Left + 80, Screen.PrimaryScreen.WorkingArea.Top + 80);
                 Bounds = desired;
             }
-            Opacity = settings.OpacityPercent / 100d;
+            var opacity = settings.OpacityPercent / 100d;
+            if (Opacity != opacity) Opacity = opacity;
             appliedLocked = settings.Locked;
             if (lockChanged && IsHandleCreated) RecreateHandle();
             RefreshVisibility();
         }
 
         public bool Allowed { get; set; } = true;
-        public void SetState(FoodBuffState value)
+        public void SetState(FoodBuffDisplay value)
         {
-            state = value ?? FoodBuffState.Unavailable();
-            RefreshVisibility();
+            var changed = value.IsWarning != state.IsWarning || (value.IsWarning && value.Condition != state.Condition) ||
+                (value.Condition == FoodBuffCondition.Expiring && value.Seconds != state.Seconds);
+            state = value;
+            RefreshVisibility(changed);
         }
 
-        private void RefreshVisibility()
+        private void RefreshVisibility(bool changed = false)
         {
-            var alert = state.Condition == FoodBuffCondition.Missing || state.Condition == FoodBuffCondition.Expiring;
-            var show = settings.PositionPreview || (Allowed && settings.OverlayEnabled && alert);
-            if (show) { if (!Visible) Show(); Invalidate(); }
-            else if (Visible) Hide();
+            if (!settings.PositionPreview && (!Allowed || !settings.OverlayEnabled || !state.IsWarning))
+            {
+                if (Visible) Hide();
+                return;
+            }
+            if (Visible && !changed && displayedLanguage == settings.DisplayLanguage && displayedLocked == settings.Locked) return;
+            displayedLanguage = settings.DisplayLanguage;
+            displayedLocked = settings.Locked;
+            if (!Visible) Show();
+            Invalidate();
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -152,12 +163,12 @@ namespace FoodBuffOverlay
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            var preview = settings.PositionPreview && state.Condition != FoodBuffCondition.Missing && state.Condition != FoodBuffCondition.Expiring;
+            var preview = settings.PositionPreview && !state.IsWarning;
             var missing = !preview && state.Condition == FoodBuffCondition.Missing;
             PaintFrame(e.Graphics, ClientSize, missing, settings.Locked);
             var main = preview ? Localization.Get(settings.DisplayLanguage, "OverlayPreview") : missing
                 ? Localization.Get(settings.DisplayLanguage, "OverlayMissing")
-                : Localization.Get(settings.DisplayLanguage, "OverlayRemaining", FormatRemaining(state.Remaining));
+                : Localization.Get(settings.DisplayLanguage, "OverlayRemaining", FormatRemaining(state.Seconds));
             var detail = preview ? Localization.Get(settings.DisplayLanguage, "OverlayPreviewDetail") : missing
                 ? Localization.Get(settings.DisplayLanguage, "OverlayMissingDetail")
                 : Localization.Get(settings.DisplayLanguage, "OverlayExpiringDetail");
@@ -213,9 +224,8 @@ namespace FoodBuffOverlay
             }
         }
 
-        internal static string FormatRemaining(TimeSpan value)
+        internal static string FormatRemaining(int total)
         {
-            var total = Math.Max(0, (int)Math.Ceiling(value.TotalSeconds));
             return (total / 60).ToString("00") + ":" + (total % 60).ToString("00");
         }
 

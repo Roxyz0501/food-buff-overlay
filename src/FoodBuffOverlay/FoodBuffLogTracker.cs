@@ -92,7 +92,10 @@ namespace FoodBuffOverlay
                                     if (!discardLine && lineLength > 0)
                                     {
                                         var count = lineBuffer[lineLength - 1] == (byte)'\r' ? lineLength - 1 : lineLength;
-                                        if (count > 0) ProcessReplayLine(Utf8.GetString(lineBuffer, 0, count));
+                                        // Most ACT records are unrelated. Decode only status events, including a possible UTF-8 BOM.
+                                        var offset = count >= 3 && lineBuffer[0] == 0xef && lineBuffer[1] == 0xbb && lineBuffer[2] == 0xbf ? 3 : 0;
+                                        if (count >= offset + 3 && IsStatusPrefix(lineBuffer[offset], lineBuffer[offset + 1], lineBuffer[offset + 2]))
+                                            ProcessLine(Utf8.GetString(lineBuffer, 0, count), true);
                                     }
                                     lineLength = 0;
                                     discardLine = false;
@@ -118,7 +121,8 @@ namespace FoodBuffOverlay
 
         public bool ProcessLine(string line) => ProcessLine(line, false);
 
-        private void ProcessReplayLine(string line) => ProcessLine(line, true);
+        private static bool IsStatusPrefix(int first, int second, int separator) =>
+            separator == '|' && ((first == '2' && second == '6') || (first == '3' && second == '0'));
 
         private bool ProcessLine(string line, bool fromReplay)
         {
@@ -152,7 +156,7 @@ namespace FoodBuffOverlay
                 existing.FromReplay = statusEvent.FromReplay;
                 existing.LastSeenUtc = DateTime.UtcNow;
                 recency.Remove(existing.Node);
-                existing.Node = recency.AddLast(statusEvent.TargetId);
+                recency.AddLast(existing.Node);
                 return;
             }
 
@@ -199,28 +203,31 @@ namespace FoodBuffOverlay
         public FoodBuffState Resolve(FoodBuffState snapshot, uint currentPlayerId, int warningMinutes)
         {
             SetPlayerId(currentPlayerId);
-            return ResolveMember(snapshot,currentPlayerId,warningMinutes);
+            var remaining = LogFallback(snapshot, currentPlayerId, DateTime.UtcNow);
+            return remaining.HasValue ? FoodBuffState.FromRemaining(remaining.Value, warningMinutes)
+                : snapshot ?? FoodBuffState.Unavailable();
         }
 
-        public FoodBuffState ResolveMember(FoodBuffState snapshot, uint currentPlayerId, int warningMinutes)
+        public FoodBuffDisplay ResolveMemberAt(FoodBuffState snapshot, uint memberId, DateTime now, int warningMinutes)
         {
-            if (snapshot == null || snapshot.Condition == FoodBuffCondition.Unavailable || currentPlayerId == 0)
-                return snapshot ?? FoodBuffState.Unavailable();
+            var remaining = LogFallback(snapshot, memberId, now);
+            return remaining.HasValue ? FoodBuffDisplay.FromRemaining(remaining.Value, warningMinutes)
+                : (snapshot ?? FoodBuffState.Unavailable()).At(now, warningMinutes);
+        }
+
+        private TimeSpan? LogFallback(FoodBuffState snapshot, uint memberId, DateTime now)
+        {
+            // Only a missing snapshot needs a lookup in the live/replayed log.
+            if (snapshot == null || snapshot.Condition != FoodBuffCondition.Missing || memberId == 0) return null;
 
             lock (sync)
             {
                 // SetPlayerId pins only the local player; party lookups share this cache.
-                if (snapshot.Condition == FoodBuffCondition.Active || snapshot.Condition == FoodBuffCondition.Expiring)
-                    return snapshot;
                 TargetState state;
-                if (!states.TryGetValue(currentPlayerId, out state) || !state.IsActive) return snapshot;
-                var remaining = state.ExpiryUtc - DateTime.UtcNow;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    state.IsActive = false;
-                    return snapshot;
-                }
-                return FoodBuffState.FromRemaining(remaining, warningMinutes);
+                if (!states.TryGetValue(memberId, out state) || !state.IsActive) return null;
+                if (state.ExpiryUtc > now) return state.ExpiryUtc - now;
+                state.IsActive = false;
+                return null;
             }
         }
 
@@ -235,12 +242,9 @@ namespace FoodBuffOverlay
         {
             statusEvent = default(StatusEvent);
             if (string.IsNullOrEmpty(line)) return false;
-            int typeStart, typeLength;
-            if (!TryGetField(line, 0, out typeStart, out typeLength)) return false;
-            if (typeStart < line.Length && line[typeStart] == '\uFEFF') { typeStart++; typeLength--; }
-            var isAdd = typeLength == 2 && line[typeStart] == '2' && line[typeStart + 1] == '6';
-            var isRemove = typeLength == 2 && line[typeStart] == '3' && line[typeStart + 1] == '0';
-            if (!isAdd && !isRemove) return false;
+            var start = line[0] == '\uFEFF' ? 1 : 0;
+            if (line.Length < start + 3 || !IsStatusPrefix(line[start], line[start + 1], line[start + 2])) return false;
+            var isAdd = line[start] == '2';
 
             int effectStart, effectLength;
             uint effectId;

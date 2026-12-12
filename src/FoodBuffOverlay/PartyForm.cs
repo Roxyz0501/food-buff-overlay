@@ -3,12 +3,23 @@ using System.Drawing;
 using System.Windows.Forms;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace FoodBuffOverlay
 {
     internal sealed class PartyForm : Form
     {
-        private Tuple<string, string, FoodBuffCondition>[] rows = Array.Empty<Tuple<string, string, FoodBuffCondition>>();
+        private struct PartyRow
+        {
+            public string Name;
+            public string Text;
+            public FoodBuffDisplay Display;
+        }
+
+        private FoodBuffDisplay[] pending = Array.Empty<FoodBuffDisplay>();
+        private PartyRow[] rows = Array.Empty<PartyRow>();
+        private readonly StringBuilder description = new StringBuilder();
+        private bool hasMissing;
         private string language;
         private bool fitting;
         private const int VerticalMargin = 12;
@@ -86,7 +97,7 @@ namespace FoodBuffOverlay
         {
             base.OnPaint(e);
             if (rows.Length == 0) return;
-            OverlayForm.PaintFrame(e.Graphics, ClientSize, rows.Any(row => row.Item3 == FoodBuffCondition.Missing), locked);
+            OverlayForm.PaintFrame(e.Graphics, ClientSize, hasMissing, locked);
             int height = (ClientSize.Height - VerticalMargin) / rows.Length;
             using (var font = new Font(Localization.FontFamily(language), Math.Max(9f, Math.Min(18f, height * .37f)), FontStyle.Bold))
             {
@@ -94,12 +105,12 @@ namespace FoodBuffOverlay
                 for (int i = 0; i < rows.Length; i++)
                 {
                     var row = rows[i];
-                    int right = Math.Min(ClientSize.Width / 2, TextRenderer.MeasureText(e.Graphics, row.Item2, font).Width + 4);
+                    int right = Math.Min(ClientSize.Width / 2, TextRenderer.MeasureText(e.Graphics, row.Text, font).Width + 4);
                     int y = VerticalMargin / 2 + i * height;
-                    var color = row.Item3 == FoodBuffCondition.Missing ? Color.FromArgb(255, 100, 106)
-                        : row.Item3 == FoodBuffCondition.Expiring ? Color.FromArgb(255, 184, 72) : Color.Wheat;
-                    TextRenderer.DrawText(e.Graphics, row.Item1, font, new Rectangle(15, y, Width - right - 31, height), Color.FloralWhite, flags);
-                    TextRenderer.DrawText(e.Graphics, row.Item2, font, new Rectangle(Width - right - 12, y, right, height), color, flags | TextFormatFlags.Right);
+                    var color = row.Display.Condition == FoodBuffCondition.Missing ? Color.FromArgb(255, 100, 106)
+                        : row.Display.Condition == FoodBuffCondition.Expiring ? Color.FromArgb(255, 184, 72) : Color.Wheat;
+                    TextRenderer.DrawText(e.Graphics, row.Name, font, new Rectangle(15, y, Width - right - 31, height), Color.FloralWhite, flags);
+                    TextRenderer.DrawText(e.Graphics, row.Text, font, new Rectangle(Width - right - 12, y, right, height), color, flags | TextFormatFlags.Right);
                 }
             }
         }
@@ -108,9 +119,8 @@ namespace FoodBuffOverlay
         {
             var opacity = settings.PartyOpacityPercent / 100d;
             if (Opacity != opacity) Opacity = opacity;
-            bool changed = locked != settings.PartyLocked || language != settings.DisplayLanguage;
-            language = settings.DisplayLanguage;
-            if (locked != settings.PartyLocked)
+            bool changed = locked != settings.PartyLocked;
+            if (changed)
             {
                 locked = settings.PartyLocked;
                 if (IsHandleCreated)
@@ -124,27 +134,59 @@ namespace FoodBuffOverlay
                 if (Visible) Hide();
                 return;
             }
-            var now = DateTime.UtcNow;
-            var next = source.Party.Select(member =>
+            // Test the entire roster before formatting any text. Most ticks have no warning.
+            var sample = source.Party.Count == 0;
+            int count = sample ? 2 : source.Party.Count;
+            if (pending.Length != count) pending = new FoodBuffDisplay[count];
+            if (sample)
             {
-                var state = tracker.ResolveMember(member.Item3.At(now, settings.PartyWarningMinutes), member.Item1, settings.PartyWarningMinutes);
-                var text = state.Condition == FoodBuffCondition.Unavailable ? "—" : state.Condition == FoodBuffCondition.Missing
-                    ? Localization.Get(language, "OverlayMissing") : OverlayForm.FormatRemaining(state.Remaining);
-                return Tuple.Create(member.Item2, text, state.Condition);
-            }).ToArray();
-            if (!settings.PartyPreview && !next.Any(row => row.Item3 == FoodBuffCondition.Missing || row.Item3 == FoodBuffCondition.Expiring))
+                pending[0] = new FoodBuffDisplay(settings.PartyWarningMinutes >= 12 ? FoodBuffCondition.Expiring : FoodBuffCondition.Active, 719);
+                pending[1] = new FoodBuffDisplay(FoodBuffCondition.Missing);
+            }
+            var now = DateTime.UtcNow;
+            bool warning = false;
+            for (int i = 0; i < source.Party.Count; i++)
+            {
+                var member = source.Party[i];
+                pending[i] = tracker.ResolveMemberAt(member.Item3, member.Item1, now, settings.PartyWarningMinutes);
+                warning |= pending[i].IsWarning;
+            }
+            if (!settings.PartyPreview && !warning)
             {
                 if (Visible) Hide();
                 return;
             }
-            if (next.Length == 0)
-                next = new[] { Tuple.Create("Player A", "11:59", settings.PartyWarningMinutes >= 12 ? FoodBuffCondition.Expiring : FoodBuffCondition.Active),
-                    Tuple.Create("Player B", Localization.Get(language, "OverlayMissing"), FoodBuffCondition.Missing) };
-            if (next.Length != rows.Length) SetRosterSize(next.Length);
-            if (changed || !rows.SequenceEqual(next))
+            if (rows.Length != count)
             {
-                rows = next;
-                AccessibleDescription = string.Join(Environment.NewLine, rows.Select(row => row.Item1 + " " + row.Item2));
+                SetRosterSize(count);
+                rows = new PartyRow[count];
+            }
+            var languageChanged = language != settings.DisplayLanguage;
+            language = settings.DisplayLanguage;
+            hasMissing = false;
+            for (int i = 0; i < count; i++)
+            {
+                var name = sample ? (i == 0 ? "Player A" : "Player B") : source.Party[i].Item2;
+                var display = pending[i];
+                hasMissing |= display.Condition == FoodBuffCondition.Missing;
+                ref var row = ref rows[i];
+                if (!languageChanged && row.Text != null && row.Name == name &&
+                    row.Display.Condition == display.Condition && row.Display.Seconds == display.Seconds) continue;
+                row.Name = name;
+                row.Display = display;
+                row.Text = display.Condition == FoodBuffCondition.Unavailable ? "—" : display.Condition == FoodBuffCondition.Missing
+                    ? Localization.Get(language, "OverlayMissing") : OverlayForm.FormatRemaining(display.Seconds);
+                changed = true;
+            }
+            if (changed)
+            {
+                description.Clear();
+                for (int i = 0; i < count; i++)
+                {
+                    if (i > 0) description.AppendLine();
+                    description.Append(rows[i].Name).Append(' ').Append(rows[i].Text);
+                }
+                AccessibleDescription = description.ToString();
                 Invalidate();
             }
             if (!Visible) Show();
